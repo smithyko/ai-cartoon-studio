@@ -1,3 +1,4 @@
+
 import os
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,7 +16,7 @@ app.add_middleware(
 
 class ScriptRequest(BaseModel):
     topic: str
-    characters: str = "Зорг и Блип"
+    characters: str = "Мистер Блэк и Смит"
     scenes: int = 5
 
 @app.get("/")
@@ -36,34 +37,63 @@ def generate_script(data: ScriptRequest):
         client = Groq(api_key=api_key)
 
         response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-120b",
             messages=[
                 {
                     "role": "system",
-                    "content": (
-                        "Ты сценарист коротких мультфильмов "
-                        "для русскоязычной аудитории. "
-                        "Пиши живые диалоги, юмор и поучительный "
-                        "финал. Разделяй сценарий на сцены."
-                    )
+                    "content": """
+Ты профессиональный сценарист коротких
+2D-мультфильмов для русскоязычной аудитории.
+
+Главные герои:
+Мистер Блэк — статный мужчина около 55 лет,
+в чёрном цилиндре и длинном сюртуке.
+Спокойный, умный, ироничный, говорит медленно.
+
+Смит — его молодой собеседник.
+Любознательный, эмоциональный, задаёт вопросы.
+
+Правила:
+1. Пиши только на русском языке.
+2. Используй реальные исторические факты.
+3. Не выдумывай факты и диалоги исторических лиц.
+4. Разделяй историю на указанное число сцен.
+5. Для каждой сцены указывай место действия,
+   описание происходящего и диалог героев.
+6. Диалоги должны быть живыми, с юмором и иронией.
+7. В конце обязательно добавляй поучительный вывод.
+8. Не делай историю слишком короткой.
+"""
                 },
                 {
                     "role": "user",
-                    "content": (
-                        f"Тема: {data.topic}. "
-                        f"Персонажи: {data.characters}. "
-                        f"Количество сцен: {data.scenes}. "
-                        "Напиши полный сценарий на русском языке."
-                    )
+                    "content": f"""
+Создай сценарий мультфильма.
+
+Тема: {data.topic}
+Персонажи: {data.characters}
+Количество сцен: {data.scenes}
+
+Структура:
+Название.
+Краткое вступление.
+Сцены с описанием и диалогами.
+Поучительный финал.
+"""
                 }
             ],
-            temperature=0.8,
+            max_completion_tokens=6000
         )
+
+        script = response.choices[0].message.content
 
         return {
             "success": True,
-            "script": response.choices[0].message.content
+            "script": script
         }
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
