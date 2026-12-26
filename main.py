@@ -111,23 +111,26 @@ def create_video(image_bytes, extension, prompt, duration_seconds, steps):
         client = Client(WAN_SPACE)
 
         result = client.predict(
-            handle_file(temp_image),
-            None,
-            prompt,
-            float(steps),
+            handle_file(temp_image),  # 1. Input Image
+            None,                     # 2. Last Image
+            prompt,                   # 3. Prompt
+            int(steps),               # 4. Steps
+
             "Bright tones, overexposed, static, blurred details, subtitles, low quality, deformed faces, extra fingers",
-            float(duration_seconds),
-            1.0,
-            1.0,
-            0,
-            True,
-            6,
-            "UniPCMultistep",
-            3.0,
-            "16",
-            True,
-            False,
-            True,
+
+            float(duration_seconds),  # 6. Duration
+            1.0,                      # 7. CFG high noise
+            1.0,                      # 8. CFG low noise
+            0,                        # 9. Seed
+            True,                     # 10. Randomize seed
+            6,                        # 11. Quality
+            "UniPCMultistep",         # 12. Scheduler
+            3.0,                      # 13. Flow Shift
+            16,                       # 14. FPS — ИСПРАВЛЕНО
+            True,                     # 15. Safe Mode
+            False,                    # 16. Auto Trigger LoRAs
+            True,                     # 17. Display result
+
             api_name="/generate_video"
         )
 
@@ -158,6 +161,7 @@ def create_video(image_bytes, extension, prompt, duration_seconds, steps):
     except Exception as e:
         if destination and destination.exists():
             destination.unlink()
+
         raise RuntimeError(str(e))
 
     finally:
@@ -357,6 +361,7 @@ def generate_video(data: VideoRequest):
 
             if "image/jpeg" in header or "image/jpg" in header:
                 extension = ".jpg"
+
             elif "image/webp" in header:
                 extension = ".webp"
 
