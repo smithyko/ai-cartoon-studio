@@ -1,7 +1,9 @@
+
 import os
 import base64
 import tempfile
 import shutil
+import urllib.request
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -11,19 +13,18 @@ from pydantic import BaseModel, Field
 from groq import Groq
 from gradio_client import Client, handle_file
 
-=========================
 
-НАСТРОЙКИ
-
-=========================
+# =========================
+# НАСТРОЙКИ
+# =========================
 
 app = FastAPI(title="AI Cartoon Studio")
 
 app.add_middleware(
-CORSMiddleware,
-allow_origins=[""],
-allow_methods=[""],
-allow_headers=["*"],
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 WAN_SPACE = "AST-1320/Wan-2.2-14B-Image-to-Video-Lightning"
@@ -32,71 +33,111 @@ OUTPUT_DIR = Path("outputs")
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 app.mount(
-"/videos",
-StaticFiles(directory=str(OUTPUT_DIR)),
-name="videos"
+    "/videos",
+    StaticFiles(directory=str(OUTPUT_DIR)),
+    name="videos"
 )
 
-=========================
 
-МОДЕЛИ ДАННЫХ
-
-=========================
+# =========================
+# МОДЕЛИ ДАННЫХ
+# =========================
 
 class ScriptRequest(BaseModel):
-topic: str
-characters: str = "Мистер Блэк и Смит"
-scenes: int = Field(default=5, ge=3, le=10)
+    topic: str
+    characters: str = "Мистер Блэк и Смит"
+    scenes: int = Field(default=5, ge=3, le=10)
+
 
 class VideoRequest(BaseModel):
-image_data: str
-prompt: str
-duration_seconds: float = Field(default=5.1, ge=0.5, le=20.1)
-steps: int = Field(default=6, ge=1, le=30)
+    image_data: str
+    prompt: str
+    duration_seconds: float = Field(default=5.1, ge=0.5, le=20.1)
+    steps: int = Field(default=6, ge=1, le=30)
 
-=========================
 
-ГЛАВНАЯ СТРАНИЦА
+# =========================
+# ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ
+# СОХРАНЕНИЯ ВИДЕО WAN
+# =========================
 
-=========================
+def save_wan_video(video_result, destination):
+
+    video_path = None
+    video_url = None
+
+    if isinstance(video_result, dict):
+        video_path = video_result.get("path")
+        video_url = video_result.get("url")
+
+    elif isinstance(video_result, str):
+        video_path = video_result
+
+    else:
+        video_path = getattr(video_result, "path", None)
+        video_url = getattr(video_result, "url", None)
+
+    # Сначала пробуем локальный файл
+    if video_path and os.path.isfile(video_path):
+        shutil.copy2(video_path, destination)
+        return
+
+    # Если локального файла нет, пробуем URL
+    if video_url and video_url.startswith("http"):
+        with urllib.request.urlopen(video_url, timeout=180) as response:
+            with open(destination, "wb") as output:
+                shutil.copyfileobj(response, output)
+
+        return
+
+    raise RuntimeError(
+        f"Не удалось получить файл видео. "
+        f"path={video_path}, url={video_url}"
+    )
+
+
+# =========================
+# ГЛАВНАЯ СТРАНИЦА
+# =========================
 
 @app.get("/")
 def home():
-return {
-"status": "AI Cartoon Studio работает",
-"script_engine": "Groq",
-"video_engine": "Wan 2.2",
-"video_endpoint": "/generate-video",
-"video_status": "Готов к тестированию"
-}
 
-=========================
+    return {
+        "status": "AI Cartoon Studio работает",
+        "script_engine": "Groq",
+        "video_engine": "Wan 2.2",
+        "video_endpoint": "/generate-video",
+        "video_status": "Готов к тестированию"
+    }
 
-ГЕНЕРАЦИЯ СЦЕНАРИЯ
 
-=========================
+# =========================
+# ГЕНЕРАЦИЯ СЦЕНАРИЯ
+# =========================
 
 @app.post("/generate")
 def generate_script(data: ScriptRequest):
 
-api_key = os.getenv("GROQ_API_KEY")  
+    api_key = os.getenv("GROQ_API_KEY")
 
-if not api_key:  
-    raise HTTPException(  
-        status_code=500,  
-        detail="Не настроен GROQ_API_KEY"  
-    )  
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Не настроен GROQ_API_KEY"
+        )
 
-try:  
-    client = Groq(api_key=api_key)  
+    try:
 
-    response = client.chat.completions.create(  
-        model="openai/gpt-oss-120b",  
-        messages=[  
-            {  
-                "role": "system",  
-                "content": """
+        client = Groq(api_key=api_key)
 
+        response = client.chat.completions.create(
+            model="openai/gpt-oss-120b",
+
+            messages=[
+                {
+                    "role": "system",
+                    "content": """
 Ты профессиональный сценарист коротких
 2D-мультфильмов для русскоязычной аудитории.
 
@@ -121,23 +162,22 @@ try:
 Говорит быстро.
 
 ПРАВИЛА:
-
 1. Только русский язык.
 2. Используй реальные исторические факты.
 3. Не выдумывай исторические события.
 4. Разделяй историю на указанное число сцен.
 5. Каждая сцена содержит место действия,
-   описание происходящего и диалог.
+описание происходящего и диалог.
 6. Диалоги живые, с юмором и иронией.
 7. В конце обязательно поучительный вывод.
 8. Заголовки: Сцена 1, Сцена 2 и так далее.
 9. Не меняй характеры персонажей.
-   """
-   },
-   {
-   "role": "user",
-   "content": f"""
-   Создай сценарий мультфильма.
+"""
+                },
+                {
+                    "role": "user",
+                    "content": f"""
+Создай сценарий мультфильма.
 
 Тема: {data.topic}
 Персонажи: {data.characters}
@@ -149,173 +189,185 @@ try:
 Сцены с описанием и диалогами.
 Поучительный финал.
 """
-}
-],
-max_completion_tokens=6000
-)
+                }
+            ],
 
-script = response.choices[0].message.content  
+            max_completion_tokens=6000
+        )
 
-    if not script:  
-        raise RuntimeError("Groq вернул пустой сценарий")  
+        script = response.choices[0].message.content
 
-    return {  
-        "success": True,  
-        "script": script  
-    }  
+        if not script:
+            raise RuntimeError("Groq вернул пустой сценарий")
 
-except Exception as e:  
-    raise HTTPException(  
-        status_code=500,  
-        detail=f"Ошибка генерации сценария: {str(e)}"  
-    )
+        return {
+            "success": True,
+            "script": script
+        }
 
-=========================
+    except Exception as e:
 
-ГЕНЕРАЦИЯ ВИДЕО WAN 2.2
+        raise HTTPException(
+            status_code=500,
+            detail=f"Ошибка генерации сценария: {str(e)}"
+        )
 
-=========================
+
+# =========================
+# ГЕНЕРАЦИЯ ВИДЕО WAN 2.2
+# =========================
 
 @app.post("/generate-video")
 def generate_video(data: VideoRequest):
 
-temp_image = None  
+    temp_image = None
+    destination = None
 
-try:  
+    try:
 
-    # Получаем изображение  
-    image_data = data.image_data.strip()  
+        # Получаем изображение
+        image_data = data.image_data.strip()
 
-    if image_data.startswith("data:"):  
-        image_data = image_data.split(",", 1)[1]  
+        extension = ".png"
 
-    image_bytes = base64.b64decode(  
-        image_data,  
-        validate=True  
-    )  
+        if image_data.startswith("data:"):
 
-    if not image_bytes:  
-        raise ValueError("Изображение пустое")  
+            header, image_data = image_data.split(",", 1)
 
-    # Создаём временный файл  
-    with tempfile.NamedTemporaryFile(  
-        suffix=".png",  
-        delete=False  
-    ) as temp:  
+            if "image/jpeg" in header or "image/jpg" in header:
+                extension = ".jpg"
 
-        temp.write(image_bytes)  
-        temp_image = temp.name  
+            elif "image/webp" in header:
+                extension = ".webp"
 
-    # Подключаем Wan 2.2  
-    client = Client(WAN_SPACE)  
+        image_bytes = base64.b64decode(
+            image_data,
+            validate=True
+        )
 
-    # Отправляем параметры строго  
-    # в порядке API Wan 2.2  
-    result = client.predict(  
-        handle_file(temp_image),       # input_image  
-        None,                          # last_image  
-        data.prompt,                   # prompt  
-        float(data.steps),             # steps  
+        if not image_bytes:
+            raise ValueError("Изображение пустое")
 
-        "Bright tones, overexposed, "  
-        "static, blurred details, "  
-        "subtitles, low quality, "  
-        "deformed faces, extra fingers",  # negative_prompt  
+        # Создаём временное изображение
+        with tempfile.NamedTemporaryFile(
+            suffix=extension,
+            delete=False
+        ) as temp:
 
-        float(data.duration_seconds),  # duration_seconds  
-        1.0,                           # guidance_scale  
-        1.0,                           # guidance_scale_2  
-        0,                             # seed  
-        True,                          # randomize_seed  
-        6,                             # quality  
-        "UniPCMultistep",              # scheduler  
-        3.0,                           # flow_shift  
-        "16",                          # frame_multiplier  
-        True,                          # safe_mode  
-        False,                         # auto_lora_enabled  
-        True,                          # video_component  
+            temp.write(image_bytes)
+            temp_image = temp.name
 
-        api_name="/generate_video"  
-    )  
+        # Подключаем Wan 2.2
+        client = Client(WAN_SPACE)
 
-    # Wan возвращает:  
-    # result[0] — Preview  
-    # result[1] — Download Video  
-    # result[2] — Seed  
+        # Генерация видео
+        result = client.predict(
 
-    if not isinstance(result, (list, tuple)):  
-        raise RuntimeError(  
-            "Неожиданный формат ответа Wan 2.2"  
-        )  
+            handle_file(temp_image),       # 1. Input Image
+            None,                          # 2. Last Image
+            data.prompt,                   # 3. Prompt
+            float(data.steps),             # 4. Steps
 
-    if len(result) < 2:  
-        raise RuntimeError(  
-            f"Wan вернул недостаточно данных: {result}"  
-        )  
+            "Bright tones, overexposed, "
+            "static, blurred details, "
+            "subtitles, low quality, "
+            "deformed faces, extra fingers",
 
-    video_result = result[1]  
+            float(data.duration_seconds),  # 6. Duration
+            1.0,                           # 7. CFG high noise
+            1.0,                           # 8. CFG low noise
+            0,                             # 9. Seed
+            True,                          # 10. Randomize seed
+            6,                             # 11. Quality
+            "UniPCMultistep",              # 12. Scheduler
+            3.0,                           # 13. Flow Shift
+            "16",                          # 14. FPS
+            True,                          # 15. Safe Mode
+            False,                         # 16. Auto Trigger LoRAs
+            True,                          # 17. Display result
 
-    if isinstance(video_result, dict):  
-        video_path = video_result.get("path")  
-    else:  
-        video_path = str(video_result)  
+            api_name="/generate_video"
+        )
 
-    if not video_path or not os.path.isfile(video_path):  
-        raise RuntimeError(  
-            f"Видео не найдено. Ответ Wan: {video_result}"  
-        )  
+        # Проверяем ответ Wan
+        if not isinstance(result, (list, tuple)):
+            raise RuntimeError(
+                f"Неожиданный ответ Wan: {result}"
+            )
 
-    # Сохраняем MP4  
-    filename = f"video_{os.urandom(6).hex()}.mp4"  
-    destination = OUTPUT_DIR / filename  
+        if len(result) < 3:
+            raise RuntimeError(
+                f"Wan вернул недостаточно данных: {result}"
+            )
 
-    shutil.copy2(video_path, destination)  
+        # result[0] — Preview
+        # result[1] — Download Video
+        # result[2] — Seed
 
-    return {  
-        "success": True,  
-        "message": "Видео успешно создано",  
-        "filename": filename,  
-        "video_url": f"/videos/{filename}",  
-        "seed": result[2] if len(result) > 2 else None  
-    }  
+        video_result = result[1]
 
-except Exception as e:  
+        # Создаём имя файла
+        filename = f"video_{os.urandom(6).hex()}.mp4"
 
-    raise HTTPException(  
-        status_code=500,  
-        detail=f"Ошибка генерации видео: {str(e)}"  
-    )  
+        destination = OUTPUT_DIR / filename
 
-finally:  
+        # Сохраняем видео
+        save_wan_video(
+            video_result,
+            destination
+        )
 
-    if temp_image and os.path.exists(temp_image):  
-        os.remove(temp_image)
+        if not destination.exists() or destination.stat().st_size == 0:
+            raise RuntimeError("Сохранённый видеофайл пуст")
 
-=========================
+        return {
+            "success": True,
+            "message": "Видео успешно создано",
+            "filename": filename,
+            "video_url": f"/videos/{filename}",
+            "seed": result[2]
+        }
 
-ПРОВЕРКА API WAN 2.2
+    except Exception as e:
 
-=========================
+        if destination and destination.exists():
+            destination.unlink()
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Ошибка генерации видео: {str(e)}"
+        )
+
+    finally:
+
+        if temp_image and os.path.exists(temp_image):
+            os.remove(temp_image)
+
+
+# =========================
+# ПРОВЕРКА API WAN 2.2
+# =========================
 
 @app.get("/wan-api-info")
 def wan_api_info():
 
-try:  
-    client = Client(WAN_SPACE)  
+    try:
 
-    api_info = client.view_api(  
-        return_format="dict"  
-    )  
+        client = Client(WAN_SPACE)
 
-    return {  
-        "success": True,  
-        "space": WAN_SPACE,  
-        "api": api_info  
-    }  
+        api_info = client.view_api(
+            return_format="dict"
+        )
 
-except Exception as e:  
+        return {
+            "success": True,
+            "space": WAN_SPACE,
+            "api": api_info
+        }
 
-    raise HTTPException(  
-        status_code=500,  
-        detail=f"Ошибка подключения к Wan 2.2: {str(e)}"  
-    )
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Ошибка подключения к Wan 2.2: {str(e)}"
+        )
