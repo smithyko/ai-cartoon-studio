@@ -29,7 +29,6 @@ app.add_middleware(
 
 WAN_SPACE = "AST-1320/Wan-2.2-14B-Image-to-Video-Lightning"
 
-# Hugging Face token из Render Environment
 HF_TOKEN = os.getenv("HF_TOKEN")
 
 OUTPUT_DIR = Path("outputs")
@@ -48,10 +47,17 @@ app.mount(
 
 def get_wan_client():
     try:
+        if not HF_TOKEN:
+            raise RuntimeError(
+                "Переменная HF_TOKEN не настроена в Render"
+            )
+
         return Client(
             WAN_SPACE,
-            hf_token=HF_TOKEN
+            token=HF_TOKEN,
+            verbose=False
         )
+
     except Exception as e:
         raise RuntimeError(
             f"Ошибка авторизации Hugging Face: {str(e)}"
@@ -143,9 +149,7 @@ def create_video(
             None,
             prompt,
             int(steps),
-
             "Bright tones, overexposed, static, blurred details, subtitles, low quality, deformed faces, extra fingers",
-
             float(duration_seconds),
             1.0,
             1.0,
@@ -158,7 +162,6 @@ def create_video(
             True,
             False,
             True,
-
             api_name="/generate_video"
         )
 
