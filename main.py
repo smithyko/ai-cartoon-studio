@@ -62,7 +62,7 @@ class ScriptRequest(BaseModel):
 class VideoRequest(BaseModel):
     image_data: str
     prompt: str
-    duration_seconds: float = Field(default=5.1, ge=4, le=12)
+    duration_seconds: int = Field(default=5, ge=4, le=12)
     steps: int = Field(default=6, ge=1, le=30)
 
 
@@ -99,7 +99,9 @@ def agnes_request(url, method="GET", payload=None):
             request,
             timeout=180
         ) as response:
-            return json.loads(response.read().decode("utf-8"))
+            return json.loads(
+                response.read().decode("utf-8")
+            )
 
     except urllib.error.HTTPError as e:
         error_body = e.read().decode(
@@ -138,7 +140,7 @@ def make_image_data_uri(image_bytes, extension):
 
 
 # =========================
-# СКАЧИВАНИЕ ГОТОВОГО ВИДЕО
+# СКАЧИВАНИЕ ВИДЕО
 # =========================
 
 def download_video(video_url, destination):
@@ -184,9 +186,11 @@ def create_video(
     if not image_bytes:
         raise RuntimeError("Изображение пустое")
 
+    duration_seconds = int(round(duration_seconds))
+
     if not 4 <= duration_seconds <= 12:
         raise RuntimeError(
-            "Agnes Video 2.5 Flash поддерживает длительность от 4 до 12 секунд"
+            "Длительность должна быть от 4 до 12 секунд"
         )
 
     destination = None
@@ -198,18 +202,22 @@ def create_video(
             extension
         )
 
-        # Создаём задачу генерации
+        # Создание задачи Agnes
 
         payload = {
             "model": AGNES_MODEL,
             "prompt": prompt,
             "mode": "keyframe",
             "first_frame": image_uri,
-            "seconds": str(int(round(duration_seconds))),
+            "seconds": str(duration_seconds),
             "size": "720P",
-            "aspect_ratio": "16:9",
             "n": 1
         }
+
+        # ВАЖНО:
+        # aspect_ratio не передаём.
+        # В режиме keyframe пропорции
+        # берутся из исходного изображения.
 
         create_url = (
             AGNES_BASE_URL.rstrip("/") + "/videos"
@@ -231,7 +239,7 @@ def create_video(
                 f"Agnes не вернул video_id: {result}"
             )
 
-        # Ожидаем завершения генерации
+        # Ожидание готовности видео
 
         poll_url = (
             "https://apihub.agnes-ai.com/agnesapi?"
@@ -242,6 +250,7 @@ def create_video(
         )
 
         deadline = time.time() + 1800
+
         video_url = None
         final_status = None
 
@@ -262,7 +271,8 @@ def create_video(
 
                 if not video_url:
                     raise RuntimeError(
-                        f"Видео готово, но ссылка отсутствует: {status_result}"
+                        "Видео готово, но ссылка отсутствует: "
+                        f"{status_result}"
                     )
 
                 break
@@ -274,10 +284,11 @@ def create_video(
 
         if not video_url:
             raise RuntimeError(
-                f"Время ожидания истекло. Последний статус: {final_status}"
+                "Время ожидания истекло. "
+                f"Последний статус: {final_status}"
             )
 
-        # Сохраняем MP4
+        # Сохранение MP4
 
         filename = (
             f"video_{os.urandom(6).hex()}.mp4"
@@ -444,7 +455,7 @@ def generate_script(data: ScriptRequest):
 def generate_video_upload(
     image: UploadFile = File(...),
     prompt: str = Form(...),
-    duration_seconds: float = Form(5.1),
+    duration_seconds: int = Form(5),
     steps: int = Form(6)
 ):
 
@@ -572,7 +583,9 @@ def agnes_api_info():
     }
 
 
-# Старый адрес оставлен для совместимости
+# =========================
+# СОВМЕСТИМОСТЬ СО СТАРЫМ URL
+# =========================
 
 @app.get("/wan-api-info")
 def old_wan_api_info():
