@@ -29,6 +29,9 @@ app.add_middleware(
 
 WAN_SPACE = "AST-1320/Wan-2.2-14B-Image-to-Video-Lightning"
 
+# Hugging Face token из Render Environment
+HF_TOKEN = os.getenv("HF_TOKEN")
+
 OUTPUT_DIR = Path("outputs")
 OUTPUT_DIR.mkdir(exist_ok=True)
 
@@ -37,6 +40,22 @@ app.mount(
     StaticFiles(directory=str(OUTPUT_DIR)),
     name="videos"
 )
+
+
+# =========================
+# ПОДКЛЮЧЕНИЕ WAN 2.2
+# =========================
+
+def get_wan_client():
+    try:
+        return Client(
+            WAN_SPACE,
+            hf_token=HF_TOKEN
+        )
+    except Exception as e:
+        raise RuntimeError(
+            f"Ошибка авторизации Hugging Face: {str(e)}"
+        )
 
 
 # =========================
@@ -81,7 +100,10 @@ def save_wan_video(video_result, destination):
         return
 
     if video_url and video_url.startswith("http"):
-        with urllib.request.urlopen(video_url, timeout=180) as response:
+        with urllib.request.urlopen(
+            video_url,
+            timeout=180
+        ) as response:
             with open(destination, "wb") as output:
                 shutil.copyfileobj(response, output)
         return
@@ -95,7 +117,13 @@ def save_wan_video(video_result, destination):
 # ОБЩАЯ ФУНКЦИЯ WAN 2.2
 # =========================
 
-def create_video(image_bytes, extension, prompt, duration_seconds, steps):
+def create_video(
+    image_bytes,
+    extension,
+    prompt,
+    duration_seconds,
+    steps
+):
 
     temp_image = None
     destination = None
@@ -108,37 +136,41 @@ def create_video(image_bytes, extension, prompt, duration_seconds, steps):
             temp.write(image_bytes)
             temp_image = temp.name
 
-        client = Client(WAN_SPACE)
+        client = get_wan_client()
 
         result = client.predict(
-            handle_file(temp_image),  # 1. Input Image
-            None,                     # 2. Last Image
-            prompt,                   # 3. Prompt
-            int(steps),               # 4. Steps
+            handle_file(temp_image),
+            None,
+            prompt,
+            int(steps),
 
             "Bright tones, overexposed, static, blurred details, subtitles, low quality, deformed faces, extra fingers",
 
-            float(duration_seconds),  # 6. Duration
-            1.0,                      # 7. CFG high noise
-            1.0,                      # 8. CFG low noise
-            0,                        # 9. Seed
-            True,                     # 10. Randomize seed
-            6,                        # 11. Quality
-            "UniPCMultistep",         # 12. Scheduler
-            3.0,                      # 13. Flow Shift
-            16,                       # 14. FPS — ИСПРАВЛЕНО
-            True,                     # 15. Safe Mode
-            False,                    # 16. Auto Trigger LoRAs
-            True,                     # 17. Display result
+            float(duration_seconds),
+            1.0,
+            1.0,
+            0,
+            True,
+            6,
+            "UniPCMultistep",
+            3.0,
+            16,
+            True,
+            False,
+            True,
 
             api_name="/generate_video"
         )
 
         if not isinstance(result, (list, tuple)):
-            raise RuntimeError(f"Неожиданный ответ Wan: {result}")
+            raise RuntimeError(
+                f"Неожиданный ответ Wan: {result}"
+            )
 
         if len(result) < 3:
-            raise RuntimeError(f"Wan вернул недостаточно данных: {result}")
+            raise RuntimeError(
+                f"Wan вернул недостаточно данных: {result}"
+            )
 
         video_result = result[1]
 
@@ -147,8 +179,13 @@ def create_video(image_bytes, extension, prompt, duration_seconds, steps):
 
         save_wan_video(video_result, destination)
 
-        if not destination.exists() or destination.stat().st_size == 0:
-            raise RuntimeError("Сохранённый видеофайл пуст")
+        if (
+            not destination.exists()
+            or destination.stat().st_size == 0
+        ):
+            raise RuntimeError(
+                "Сохранённый видеофайл пуст"
+            )
 
         return {
             "success": True,
@@ -159,12 +196,14 @@ def create_video(image_bytes, extension, prompt, duration_seconds, steps):
         }
 
     except Exception as e:
+
         if destination and destination.exists():
             destination.unlink()
 
         raise RuntimeError(str(e))
 
     finally:
+
         if temp_image and os.path.exists(temp_image):
             os.remove(temp_image)
 
@@ -181,6 +220,9 @@ def home():
         "script_engine": "Groq",
         "video_engine": "Wan 2.2",
         "video_endpoint": "/generate-video-upload",
+        "huggingface_token": (
+            "configured" if HF_TOKEN else "missing"
+        ),
         "video_status": "Готов к тестированию"
     }
 
@@ -234,13 +276,15 @@ def generate_script(data: ScriptRequest):
 1. Только русский язык.
 2. Используй реальные исторические факты.
 3. Не выдумывай исторические события.
-4. Разделяй историю на указанное число сцен.
-5. Каждая сцена содержит место действия,
+4. Строго соблюдай тему пользователя.
+5. Не заменяй тему другой историей.
+6. Разделяй историю на указанное число сцен.
+7. Каждая сцена содержит место действия,
 описание происходящего и диалог.
-6. Диалоги живые, с юмором и иронией.
-7. В конце обязательно поучительный вывод.
-8. Заголовки: Сцена 1, Сцена 2 и так далее.
-9. Не меняй характеры персонажей.
+8. Диалоги живые, с юмором и иронией.
+9. В конце обязательно поучительный вывод.
+10. Заголовки: Сцена 1, Сцена 2 и так далее.
+11. Не меняй характеры персонажей.
 """
                 },
                 {
@@ -257,6 +301,8 @@ def generate_script(data: ScriptRequest):
 Вступление.
 Сцены с описанием и диалогами.
 Поучительный финал.
+
+Не отклоняйся от указанной темы.
 """
                 }
             ],
@@ -266,7 +312,9 @@ def generate_script(data: ScriptRequest):
         script = response.choices[0].message.content
 
         if not script:
-            raise RuntimeError("Groq вернул пустой сценарий")
+            raise RuntimeError(
+                "Groq вернул пустой сценарий"
+            )
 
         return {
             "success": True,
@@ -293,7 +341,10 @@ def generate_video_upload(
 ):
 
     try:
-        if not image.content_type or not image.content_type.startswith("image/"):
+        if (
+            not image.content_type
+            or not image.content_type.startswith("image/")
+        ):
             raise HTTPException(
                 status_code=400,
                 detail="Загрузи файл изображения"
@@ -311,9 +362,13 @@ def generate_video_upload(
                 detail="Steps должен быть от 1 до 30"
             )
 
-        extension = Path(image.filename or "image.png").suffix.lower()
+        extension = Path(
+            image.filename or "image.png"
+        ).suffix.lower()
 
-        if extension not in [".png", ".jpg", ".jpeg", ".webp"]:
+        if extension not in [
+            ".png", ".jpg", ".jpeg", ".webp"
+        ]:
             extension = ".png"
 
         image_bytes = image.file.read()
@@ -359,7 +414,10 @@ def generate_video(data: VideoRequest):
         if image_data.startswith("data:"):
             header, image_data = image_data.split(",", 1)
 
-            if "image/jpeg" in header or "image/jpg" in header:
+            if (
+                "image/jpeg" in header
+                or "image/jpg" in header
+            ):
                 extension = ".jpg"
 
             elif "image/webp" in header:
@@ -396,7 +454,7 @@ def generate_video(data: VideoRequest):
 def wan_api_info():
 
     try:
-        client = Client(WAN_SPACE)
+        client = get_wan_client()
 
         api_info = client.view_api(
             return_format="dict"
@@ -405,6 +463,9 @@ def wan_api_info():
         return {
             "success": True,
             "space": WAN_SPACE,
+            "huggingface_token": (
+                "configured" if HF_TOKEN else "missing"
+            ),
             "api": api_info
         }
 
