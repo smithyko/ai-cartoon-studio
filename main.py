@@ -1,9 +1,13 @@
 
 import os
 import base64
-import tempfile
+import json
+import time
 import shutil
 import urllib.request
+import urllib.error
+import urllib.parse
+import mimetypes
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
@@ -11,7 +15,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from groq import Groq
-from gradio_client import Client, handle_file
 
 
 # =========================
@@ -27,9 +30,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-WAN_SPACE = "AST-1320/Wan-2.2-14B-Image-to-Video-Lightning"
+AGNES_API_KEY = os.getenv("AGNES_API_KEY")
 
-HF_TOKEN = os.getenv("HF_TOKEN")
+AGNES_BASE_URL = os.getenv(
+    "AGNES_BASE_URL",
+    "https://apihub.agnes-ai.com/v1"
+)
+
+AGNES_MODEL = "agnes-video-2.5-flash"
 
 OUTPUT_DIR = Path("outputs")
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -39,29 +47,6 @@ app.mount(
     StaticFiles(directory=str(OUTPUT_DIR)),
     name="videos"
 )
-
-
-# =========================
-# ПОДКЛЮЧЕНИЕ WAN 2.2
-# =========================
-
-def get_wan_client():
-    try:
-        if not HF_TOKEN:
-            raise RuntimeError(
-                "Переменная HF_TOKEN не настроена в Render"
-            )
-
-        return Client(
-            WAN_SPACE,
-            token=HF_TOKEN,
-            verbose=False
-        )
-
-    except Exception as e:
-        raise RuntimeError(
-            f"Ошибка авторизации Hugging Face: {str(e)}"
-        )
 
 
 # =========================
@@ -77,50 +62,110 @@ class ScriptRequest(BaseModel):
 class VideoRequest(BaseModel):
     image_data: str
     prompt: str
-    duration_seconds: float = Field(default=5.1, ge=0.5, le=20.1)
+    duration_seconds: float = Field(default=5.1, ge=4, le=12)
     steps: int = Field(default=6, ge=1, le=30)
 
 
 # =========================
-# СОХРАНЕНИЕ ВИДЕО
+# HTTP ЗАПРОСЫ AGNES
 # =========================
 
-def save_wan_video(video_result, destination):
+def agnes_request(url, method="GET", payload=None):
 
-    video_path = None
-    video_url = None
+    if not AGNES_API_KEY:
+        raise RuntimeError(
+            "Переменная AGNES_API_KEY не настроена в Render"
+        )
 
-    if isinstance(video_result, dict):
-        video_path = video_result.get("path")
-        video_url = video_result.get("url")
+    headers = {
+        "Authorization": f"Bearer {AGNES_API_KEY}",
+        "Content-Type": "application/json"
+    }
 
-    elif isinstance(video_result, str):
-        video_path = video_result
+    body = None
 
-    else:
-        video_path = getattr(video_result, "path", None)
-        video_url = getattr(video_result, "url", None)
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
 
-    if video_path and os.path.isfile(video_path):
-        shutil.copy2(video_path, destination)
-        return
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers=headers,
+        method=method
+    )
 
-    if video_url and video_url.startswith("http"):
+    try:
         with urllib.request.urlopen(
-            video_url,
+            request,
             timeout=180
+        ) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode(
+            "utf-8",
+            errors="replace"
+        )
+
+        raise RuntimeError(
+            f"Agnes API HTTP {e.code}: {error_body[:2000]}"
+        )
+
+    except urllib.error.URLError as e:
+        raise RuntimeError(
+            f"Ошибка соединения с Agnes API: {str(e)}"
+        )
+
+
+# =========================
+# СОЗДАНИЕ DATA URI
+# =========================
+
+def make_image_data_uri(image_bytes, extension):
+
+    mime_type = mimetypes.guess_type(
+        "image" + extension
+    )[0]
+
+    if not mime_type:
+        mime_type = "image/png"
+
+    encoded = base64.b64encode(
+        image_bytes
+    ).decode("utf-8")
+
+    return f"data:{mime_type};base64,{encoded}"
+
+
+# =========================
+# СКАЧИВАНИЕ ГОТОВОГО ВИДЕО
+# =========================
+
+def download_video(video_url, destination):
+
+    request = urllib.request.Request(
+        video_url,
+        headers={
+            "Authorization": f"Bearer {AGNES_API_KEY}"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=300
         ) as response:
             with open(destination, "wb") as output:
                 shutil.copyfileobj(response, output)
-        return
 
-    raise RuntimeError(
-        f"Не удалось получить видео: path={video_path}, url={video_url}"
-    )
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(
+            f"Ошибка скачивания видео: HTTP {e.code}"
+        )
 
 
 # =========================
-# ОБЩАЯ ФУНКЦИЯ WAN 2.2
+# ГЕНЕРАЦИЯ ВИДЕО AGNES
 # =========================
 
 def create_video(
@@ -128,59 +173,122 @@ def create_video(
     extension,
     prompt,
     duration_seconds,
-    steps
+    steps=6
 ):
 
-    temp_image = None
+    if not AGNES_API_KEY:
+        raise RuntimeError(
+            "Добавь AGNES_API_KEY в Render Environment"
+        )
+
+    if not image_bytes:
+        raise RuntimeError("Изображение пустое")
+
+    if not 4 <= duration_seconds <= 12:
+        raise RuntimeError(
+            "Agnes Video 2.5 Flash поддерживает длительность от 4 до 12 секунд"
+        )
+
     destination = None
 
     try:
-        with tempfile.NamedTemporaryFile(
-            suffix=extension,
-            delete=False
-        ) as temp:
-            temp.write(image_bytes)
-            temp_image = temp.name
 
-        client = get_wan_client()
-
-        result = client.predict(
-            handle_file(temp_image),
-            None,
-            prompt,
-            int(steps),
-            "Bright tones, overexposed, static, blurred details, subtitles, low quality, deformed faces, extra fingers",
-            float(duration_seconds),
-            1.0,
-            1.0,
-            0,
-            True,
-            6,
-            "UniPCMultistep",
-            3.0,
-            16,
-            True,
-            False,
-            True,
-            api_name="/generate_video"
+        image_uri = make_image_data_uri(
+            image_bytes,
+            extension
         )
 
-        if not isinstance(result, (list, tuple)):
+        # Создаём задачу генерации
+
+        payload = {
+            "model": AGNES_MODEL,
+            "prompt": prompt,
+            "mode": "keyframe",
+            "first_frame": image_uri,
+            "seconds": str(int(round(duration_seconds))),
+            "size": "720P",
+            "aspect_ratio": "16:9",
+            "n": 1
+        }
+
+        create_url = (
+            AGNES_BASE_URL.rstrip("/") + "/videos"
+        )
+
+        result = agnes_request(
+            create_url,
+            method="POST",
+            payload=payload
+        )
+
+        video_id = (
+            result.get("video_id")
+            or result.get("id")
+        )
+
+        if not video_id:
             raise RuntimeError(
-                f"Неожиданный ответ Wan: {result}"
+                f"Agnes не вернул video_id: {result}"
             )
 
-        if len(result) < 3:
-            raise RuntimeError(
-                f"Wan вернул недостаточно данных: {result}"
+        # Ожидаем завершения генерации
+
+        poll_url = (
+            "https://apihub.agnes-ai.com/agnesapi?"
+            + urllib.parse.urlencode({
+                "video_id": video_id,
+                "model_name": AGNES_MODEL
+            })
+        )
+
+        deadline = time.time() + 1800
+        video_url = None
+        final_status = None
+
+        while time.time() < deadline:
+
+            time.sleep(10)
+
+            status_result = agnes_request(
+                poll_url,
+                method="GET"
             )
 
-        video_result = result[1]
+            final_status = status_result.get("status")
 
-        filename = f"video_{os.urandom(6).hex()}.mp4"
+            if final_status == "completed":
+
+                video_url = status_result.get("url")
+
+                if not video_url:
+                    raise RuntimeError(
+                        f"Видео готово, но ссылка отсутствует: {status_result}"
+                    )
+
+                break
+
+            if final_status == "failed":
+                raise RuntimeError(
+                    f"Agnes не смог создать видео: {status_result}"
+                )
+
+        if not video_url:
+            raise RuntimeError(
+                f"Время ожидания истекло. Последний статус: {final_status}"
+            )
+
+        # Сохраняем MP4
+
+        filename = (
+            f"video_{os.urandom(6).hex()}.mp4"
+        )
+
         destination = OUTPUT_DIR / filename
 
-        save_wan_video(video_result, destination)
+        download_video(
+            video_url,
+            destination
+        )
 
         if (
             not destination.exists()
@@ -192,10 +300,11 @@ def create_video(
 
         return {
             "success": True,
-            "message": "Видео успешно создано",
+            "message": "Видео успешно создано через Agnes AI",
+            "engine": AGNES_MODEL,
+            "video_id": video_id,
             "filename": filename,
-            "video_url": f"/videos/{filename}",
-            "seed": result[2]
+            "video_url": f"/videos/{filename}"
         }
 
     except Exception as e:
@@ -204,11 +313,6 @@ def create_video(
             destination.unlink()
 
         raise RuntimeError(str(e))
-
-    finally:
-
-        if temp_image and os.path.exists(temp_image):
-            os.remove(temp_image)
 
 
 # =========================
@@ -221,10 +325,10 @@ def home():
     return {
         "status": "AI Cartoon Studio работает",
         "script_engine": "Groq",
-        "video_engine": "Wan 2.2",
+        "video_engine": AGNES_MODEL,
         "video_endpoint": "/generate-video-upload",
-        "huggingface_token": (
-            "configured" if HF_TOKEN else "missing"
+        "agnes_api_key": (
+            "configured" if AGNES_API_KEY else "missing"
         ),
         "video_status": "Готов к тестированию"
     }
@@ -246,6 +350,7 @@ def generate_script(data: ScriptRequest):
         )
 
     try:
+
         client = Groq(api_key=api_key)
 
         response = client.chat.completions.create(
@@ -332,7 +437,7 @@ def generate_script(data: ScriptRequest):
 
 
 # =========================
-# ГЕНЕРАЦИЯ ВИДЕО ЧЕРЕЗ ЗАГРУЗКУ ФАЙЛА
+# ВИДЕО: ЗАГРУЗКА ФАЙЛА
 # =========================
 
 @app.post("/generate-video-upload")
@@ -344,6 +449,7 @@ def generate_video_upload(
 ):
 
     try:
+
         if (
             not image.content_type
             or not image.content_type.startswith("image/")
@@ -353,16 +459,10 @@ def generate_video_upload(
                 detail="Загрузи файл изображения"
             )
 
-        if not 0.5 <= duration_seconds <= 20.1:
+        if not 4 <= duration_seconds <= 12:
             raise HTTPException(
                 status_code=400,
-                detail="Длительность должна быть от 0.5 до 20.1 секунды"
-            )
-
-        if not 1 <= steps <= 30:
-            raise HTTPException(
-                status_code=400,
-                detail="Steps должен быть от 1 до 30"
+                detail="Длительность должна быть от 4 до 12 секунд"
             )
 
         extension = Path(
@@ -404,17 +504,19 @@ def generate_video_upload(
 
 
 # =========================
-# СТАРЫЙ BASE64 ENDPOINT
+# ВИДЕО: BASE64 ENDPOINT
 # =========================
 
 @app.post("/generate-video")
 def generate_video(data: VideoRequest):
 
     try:
+
         image_data = data.image_data.strip()
         extension = ".png"
 
         if image_data.startswith("data:"):
+
             header, image_data = image_data.split(",", 1)
 
             if (
@@ -443,6 +545,7 @@ def generate_video(data: VideoRequest):
         )
 
     except Exception as e:
+
         raise HTTPException(
             status_code=500,
             detail=f"Ошибка генерации видео: {str(e)}"
@@ -450,30 +553,35 @@ def generate_video(data: VideoRequest):
 
 
 # =========================
-# ПРОВЕРКА API WAN 2.2
+# ПРОВЕРКА AGNES API
 # =========================
 
+@app.get("/agnes-api-info")
+def agnes_api_info():
+
+    return {
+        "success": bool(AGNES_API_KEY),
+        "video_engine": AGNES_MODEL,
+        "api_base": AGNES_BASE_URL,
+        "agnes_api_key": (
+            "configured" if AGNES_API_KEY else "missing"
+        ),
+        "video_endpoint": "/generate-video-upload",
+        "mode": "keyframe",
+        "resolution": "720P"
+    }
+
+
+# Старый адрес оставлен для совместимости
+
 @app.get("/wan-api-info")
-def wan_api_info():
+def old_wan_api_info():
 
-    try:
-        client = get_wan_client()
-
-        api_info = client.view_api(
-            return_format="dict"
+    return {
+        "success": bool(AGNES_API_KEY),
+        "message": "Wan 2.2 заменён на Agnes AI",
+        "video_engine": AGNES_MODEL,
+        "agnes_api_key": (
+            "configured" if AGNES_API_KEY else "missing"
         )
-
-        return {
-            "success": True,
-            "space": WAN_SPACE,
-            "huggingface_token": (
-                "configured" if HF_TOKEN else "missing"
-            ),
-            "api": api_info
-        }
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Ошибка подключения к Wan 2.2: {str(e)}"
-        )
+    }
