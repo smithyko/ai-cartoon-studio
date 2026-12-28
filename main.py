@@ -1,13 +1,7 @@
 
 import os
-import base64
-import json
-import time
-import shutil
-import urllib.request
-import urllib.error
-import urllib.parse
-import mimetypes
+import re
+import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
@@ -17,9 +11,9 @@ from pydantic import BaseModel, Field
 from groq import Groq
 
 
-# =========================
+# ==========================================
 # НАСТРОЙКИ
-# =========================
+# ==========================================
 
 app = FastAPI(title="AI Cartoon Studio")
 
@@ -27,17 +21,11 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*"]
 )
 
-AGNES_API_KEY = os.getenv("AGNES_API_KEY")
-
-AGNES_BASE_URL = os.getenv(
-    "AGNES_BASE_URL",
-    "https://apihub.agnes-ai.com/v1"
-)
-
-AGNES_MODEL = "agnes-video-2.5-flash"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = "openai/gpt-oss-120b"
 
 OUTPUT_DIR = Path("outputs")
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -49,286 +37,116 @@ app.mount(
 )
 
 
-# =========================
+# ==========================================
+# ПОСТОЯННЫЕ ПЕРСОНАЖИ
+# ==========================================
+
+MR_BLACK = """
+MR. BLACK:
+A tall, imposing, elegant man, approximately 55 years old.
+Black top hat.
+Long black Victorian frock coat.
+Dark waistcoat and white shirt.
+Neatly groomed grey moustache.
+Thick heavy eyebrows.
+Serious, intelligent, penetrating eyes.
+Walking cane with a silver knob.
+
+He NEVER smiles.
+He is calm, intelligent, skeptical and ironic.
+He speaks slowly and deliberately.
+"""
+
+MR_SMITH = """
+MR. SMITH:
+A slim young man, exactly 23 years old.
+High-volume blond quiff hairstyle, swept upwards and backwards.
+Bright colorful bomber jacket.
+Plain white T-shirt.
+Modern sneakers.
+Smartphone.
+
+Confident, energetic, curious and slightly cheeky.
+Expressive gestures and fast speech.
+"""
+
+CHARACTER_RULES = """
+STRICT CHARACTER CONSISTENCY:
+
+- Never redesign either character.
+- Never change their faces or ages.
+- Never change hair color or hairstyle.
+- Never change clothes or accessories.
+- Never swap their identities.
+- Never merge the two characters.
+- Mr. Black must NEVER smile.
+- Mr. Black always has his grey moustache and black top hat.
+- Mr. Smith always has his blond high-volume quiff.
+- Keep the same recognizable 2D cartoon art style.
+- Preserve character proportions in every scene.
+"""
+
+
+# ==========================================
 # МОДЕЛИ ДАННЫХ
-# =========================
+# ==========================================
 
 class ScriptRequest(BaseModel):
     topic: str
-    characters: str = "Мистер Блэк и Смит"
-    scenes: int = Field(default=5, ge=3, le=10)
+    characters: str = "Мистер Блэк и мистер Смит"
+    scenes: int = Field(default=5, ge=1, le=10)
 
 
-class VideoRequest(BaseModel):
-    image_data: str
-    prompt: str
-    duration_seconds: int = Field(default=5, ge=4, le=12)
-    steps: int = Field(default=6, ge=1, le=30)
+class FlowPromptRequest(BaseModel):
+    script: str
+    model: str = "Veo 3.1 Lite"
+    duration_seconds: int = Field(default=8, ge=4, le=8)
 
 
-# =========================
-# HTTP ЗАПРОСЫ AGNES
-# =========================
+# ==========================================
+# GROQ
+# ==========================================
 
-def agnes_request(url, method="GET", payload=None):
+def get_groq_client():
 
-    if not AGNES_API_KEY:
+    if not GROQ_API_KEY:
         raise RuntimeError(
-            "Переменная AGNES_API_KEY не настроена в Render"
+            "Не настроен GROQ_API_KEY в Render Environment"
         )
 
-    headers = {
-        "Authorization": f"Bearer {AGNES_API_KEY}",
-        "Content-Type": "application/json"
-    }
+    return Groq(api_key=GROQ_API_KEY)
 
-    body = None
 
-    if payload is not None:
-        body = json.dumps(payload).encode("utf-8")
+def ask_groq(system_prompt, user_prompt, max_tokens=6000):
 
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers=headers,
-        method=method
+    client = get_groq_client()
+
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {
+                "role": "system",
+                "content": system_prompt
+            },
+            {
+                "role": "user",
+                "content": user_prompt
+            }
+        ],
+        max_completion_tokens=max_tokens
     )
 
-    try:
-        with urllib.request.urlopen(
-            request,
-            timeout=180
-        ) as response:
-            return json.loads(
-                response.read().decode("utf-8")
-            )
+    result = response.choices[0].message.content
 
-    except urllib.error.HTTPError as e:
-        error_body = e.read().decode(
-            "utf-8",
-            errors="replace"
-        )
+    if not result:
+        raise RuntimeError("Groq вернул пустой ответ")
 
-        raise RuntimeError(
-            f"Agnes API HTTP {e.code}: {error_body[:2000]}"
-        )
-
-    except urllib.error.URLError as e:
-        raise RuntimeError(
-            f"Ошибка соединения с Agnes API: {str(e)}"
-        )
+    return result
 
 
-# =========================
-# СОЗДАНИЕ DATA URI
-# =========================
-
-def make_image_data_uri(image_bytes, extension):
-
-    mime_type = mimetypes.guess_type(
-        "image" + extension
-    )[0]
-
-    if not mime_type:
-        mime_type = "image/png"
-
-    encoded = base64.b64encode(
-        image_bytes
-    ).decode("utf-8")
-
-    return f"data:{mime_type};base64,{encoded}"
-
-
-# =========================
-# СКАЧИВАНИЕ ВИДЕО
-# =========================
-
-def download_video(video_url, destination):
-
-    request = urllib.request.Request(
-        video_url,
-        headers={
-            "Authorization": f"Bearer {AGNES_API_KEY}"
-        }
-    )
-
-    try:
-        with urllib.request.urlopen(
-            request,
-            timeout=300
-        ) as response:
-            with open(destination, "wb") as output:
-                shutil.copyfileobj(response, output)
-
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(
-            f"Ошибка скачивания видео: HTTP {e.code}"
-        )
-
-
-# =========================
-# ГЕНЕРАЦИЯ ВИДЕО AGNES
-# =========================
-
-def create_video(
-    image_bytes,
-    extension,
-    prompt,
-    duration_seconds,
-    steps=6
-):
-
-    if not AGNES_API_KEY:
-        raise RuntimeError(
-            "Добавь AGNES_API_KEY в Render Environment"
-        )
-
-    if not image_bytes:
-        raise RuntimeError("Изображение пустое")
-
-    duration_seconds = int(round(duration_seconds))
-
-    if not 4 <= duration_seconds <= 12:
-        raise RuntimeError(
-            "Длительность должна быть от 4 до 12 секунд"
-        )
-
-    destination = None
-
-    try:
-
-        image_uri = make_image_data_uri(
-            image_bytes,
-            extension
-        )
-
-        # Создание задачи Agnes
-
-        payload = {
-            "model": AGNES_MODEL,
-            "prompt": prompt,
-            "mode": "keyframe",
-            "first_frame": image_uri,
-            "seconds": str(duration_seconds),
-            "size": "720P",
-            "n": 1
-        }
-
-        # ВАЖНО:
-        # aspect_ratio не передаём.
-        # В режиме keyframe пропорции
-        # берутся из исходного изображения.
-
-        create_url = (
-            AGNES_BASE_URL.rstrip("/") + "/videos"
-        )
-
-        result = agnes_request(
-            create_url,
-            method="POST",
-            payload=payload
-        )
-
-        video_id = (
-            result.get("video_id")
-            or result.get("id")
-        )
-
-        if not video_id:
-            raise RuntimeError(
-                f"Agnes не вернул video_id: {result}"
-            )
-
-        # Ожидание готовности видео
-
-        poll_url = (
-            "https://apihub.agnes-ai.com/agnesapi?"
-            + urllib.parse.urlencode({
-                "video_id": video_id,
-                "model_name": AGNES_MODEL
-            })
-        )
-
-        deadline = time.time() + 1800
-
-        video_url = None
-        final_status = None
-
-        while time.time() < deadline:
-
-            time.sleep(10)
-
-            status_result = agnes_request(
-                poll_url,
-                method="GET"
-            )
-
-            final_status = status_result.get("status")
-
-            if final_status == "completed":
-
-                video_url = status_result.get("url")
-
-                if not video_url:
-                    raise RuntimeError(
-                        "Видео готово, но ссылка отсутствует: "
-                        f"{status_result}"
-                    )
-
-                break
-
-            if final_status == "failed":
-                raise RuntimeError(
-                    f"Agnes не смог создать видео: {status_result}"
-                )
-
-        if not video_url:
-            raise RuntimeError(
-                "Время ожидания истекло. "
-                f"Последний статус: {final_status}"
-            )
-
-        # Сохранение MP4
-
-        filename = (
-            f"video_{os.urandom(6).hex()}.mp4"
-        )
-
-        destination = OUTPUT_DIR / filename
-
-        download_video(
-            video_url,
-            destination
-        )
-
-        if (
-            not destination.exists()
-            or destination.stat().st_size == 0
-        ):
-            raise RuntimeError(
-                "Сохранённый видеофайл пуст"
-            )
-
-        return {
-            "success": True,
-            "message": "Видео успешно создано через Agnes AI",
-            "engine": AGNES_MODEL,
-            "video_id": video_id,
-            "filename": filename,
-            "video_url": f"/videos/{filename}"
-        }
-
-    except Exception as e:
-
-        if destination and destination.exists():
-            destination.unlink()
-
-        raise RuntimeError(str(e))
-
-
-# =========================
+# ==========================================
 # ГЛАВНАЯ СТРАНИЦА
-# =========================
+# ==========================================
 
 @app.get("/")
 def home():
@@ -336,63 +154,56 @@ def home():
     return {
         "status": "AI Cartoon Studio работает",
         "script_engine": "Groq",
-        "video_engine": AGNES_MODEL,
-        "video_endpoint": "/generate-video-upload",
-        "agnes_api_key": (
-            "configured" if AGNES_API_KEY else "missing"
-        ),
-        "video_status": "Готов к тестированию"
+        "video_engine": "Google Flow (manual generation)",
+        "flow_models": [
+            "Veo 3.1 Lite",
+            "Omni Flash 1.2"
+        ],
+        "flow_prompt_endpoint": "/generate-flow-prompts",
+        "video_upload_endpoint": "/upload-video",
+        "video_library": "/videos/",
+        "agnes": "removed",
+        "google_api_key_required": False
     }
 
 
-# =========================
+# ==========================================
+# ПРОВЕРКА СТУДИИ
+# ==========================================
+
+@app.get("/health")
+def health():
+
+    return {
+        "success": True,
+        "status": "online",
+        "groq_configured": bool(GROQ_API_KEY),
+        "video_generation": "Google Flow website"
+    }
+
+
+# ==========================================
 # ГЕНЕРАЦИЯ СЦЕНАРИЯ
-# =========================
+# ==========================================
 
 @app.post("/generate")
 def generate_script(data: ScriptRequest):
 
-    api_key = os.getenv("GROQ_API_KEY")
-
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Не настроен GROQ_API_KEY"
-        )
-
     try:
 
-        client = Groq(api_key=api_key)
-
-        response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
-            messages=[
-                {
-                    "role": "system",
-                    "content": """
+        system_prompt = f"""
 Ты профессиональный сценарист коротких
 2D-мультфильмов для русскоязычной аудитории.
 
-МИСТЕР БЛЭК:
-Высокий статный мужчина около 55 лет.
-Чёрный цилиндр, длинный чёрный сюртук,
-тёмный жилет, белая рубашка.
-Аккуратные седые усы, густые тяжёлые брови.
-Трость с серебряным набалдашником.
-Серьёзный проницательный взгляд.
-Никогда не улыбается.
-Говорит спокойно, медленно и с иронией.
+ПЕРСОНАЖИ:
 
-МИСТЕР СМИТ:
-Стройный молодой мужчина 23 лет.
-Высокая светлая причёска-квифф.
-Яркий бомбер, белая футболка,
-современные кроссовки и смартфон.
-Уверенный, эмоциональный и любознательный.
-Говорит быстро.
+{MR_BLACK}
+
+{MR_SMITH}
 
 ПРАВИЛА:
-1. Только русский язык.
+
+1. Пиши только на русском языке.
 2. Используй реальные исторические факты.
 3. Не выдумывай исторические события.
 4. Строго соблюдай тему пользователя.
@@ -401,39 +212,39 @@ def generate_script(data: ScriptRequest):
 7. Каждая сцена содержит место действия,
 описание происходящего и диалог.
 8. Диалоги живые, с юмором и иронией.
-9. В конце обязательно поучительный вывод.
-10. Заголовки: Сцена 1, Сцена 2 и так далее.
+9. Блэк говорит спокойно и медленно.
+10. Смит говорит быстро и эмоционально.
 11. Не меняй характеры персонажей.
+12. В конце обязательно сделай поучительный вывод.
+
+ФОРМАТ:
+
+Название.
+Вступление.
+Сцена 1.
+Место действия.
+Описание.
+Диалог.
+
+Сцена 2 и далее по аналогии.
+Финал.
 """
-                },
-                {
-                    "role": "user",
-                    "content": f"""
+
+        script = ask_groq(
+            system_prompt,
+            f"""
 Создай сценарий мультфильма.
 
 Тема: {data.topic}
 Персонажи: {data.characters}
 Количество сцен: {data.scenes}
 
-Структура:
-Название.
-Вступление.
-Сцены с описанием и диалогами.
-Поучительный финал.
-
-Не отклоняйся от указанной темы.
-"""
-                }
-            ],
-            max_completion_tokens=6000
+Не отклоняйся от темы.
+Каждая сцена должна быть пригодна
+для последующей видеогенерации.
+""",
+            max_tokens=6000
         )
-
-        script = response.choices[0].message.content
-
-        if not script:
-            raise RuntimeError(
-                "Groq вернул пустой сценарий"
-            )
 
         return {
             "success": True,
@@ -441,160 +252,277 @@ def generate_script(data: ScriptRequest):
         }
 
     except Exception as e:
+
         raise HTTPException(
             status_code=500,
             detail=f"Ошибка генерации сценария: {str(e)}"
         )
 
 
-# =========================
-# ВИДЕО: ЗАГРУЗКА ФАЙЛА
-# =========================
+# ==========================================
+# ПОДГОТОВКА ПРОМПТОВ GOOGLE FLOW
+# ==========================================
 
-@app.post("/generate-video-upload")
-def generate_video_upload(
-    image: UploadFile = File(...),
-    prompt: str = Form(...),
-    duration_seconds: int = Form(5),
-    steps: int = Form(6)
-):
+@app.post("/generate-flow-prompts")
+def generate_flow_prompts(data: FlowPromptRequest):
 
     try:
 
-        if (
-            not image.content_type
-            or not image.content_type.startswith("image/")
-        ):
+        if not data.script.strip():
             raise HTTPException(
                 status_code=400,
-                detail="Загрузи файл изображения"
+                detail="Сценарий не может быть пустым"
             )
 
-        if not 4 <= duration_seconds <= 12:
+        allowed_models = [
+            "Veo 3.1 Lite",
+            "Omni Flash 1.2"
+        ]
+
+        if data.model not in allowed_models:
             raise HTTPException(
                 status_code=400,
-                detail="Длительность должна быть от 4 до 12 секунд"
+                detail="Выбери Veo 3.1 Lite или Omni Flash 1.2"
             )
 
-        extension = Path(
-            image.filename or "image.png"
-        ).suffix.lower()
+        model_instructions = {
+            "Veo 3.1 Lite": """
+Prepare prompts optimized for Veo 3.1 Lite.
+Focus on cinematic movement, stable camera,
+natural character animation and visual continuity.
+""",
+            "Omni Flash 1.2": """
+Prepare concise prompts optimized for Omni Flash 1.2.
+Focus on clear actions, expressive gestures,
+consistent character appearance and simple camera movement.
+"""
+        }
 
-        if extension not in [
-            ".png", ".jpg", ".jpeg", ".webp"
-        ]:
-            extension = ".png"
+        system_prompt = f"""
+You are an expert AI animation director
+and Google Flow prompt engineer.
 
-        image_bytes = image.file.read()
+YOUR TASK:
+Convert a Russian cartoon script into separate
+English video-generation prompts.
 
-        if not image_bytes:
-            raise HTTPException(
-                status_code=400,
-                detail="Файл изображения пуст"
-            )
+PERMANENT CHARACTER DESIGNS:
 
-        return create_video(
-            image_bytes,
-            extension,
-            prompt,
-            duration_seconds,
-            steps
+{MR_BLACK}
+
+{MR_SMITH}
+
+{CHARACTER_RULES}
+
+VISUAL STYLE:
+Premium high-quality 2D animated cartoon.
+Clean outlines, expressive faces,
+consistent proportions, detailed backgrounds,
+smooth natural animation.
+Not photorealistic. Not 3D.
+
+{model_instructions[data.model]}
+
+RULES:
+
+1. Create one separate prompt for every scene.
+2. Preserve the original story and dialogue meaning.
+3. Describe the location and background.
+4. Describe exactly what each character does.
+5. Describe facial expressions and body movements.
+6. Include camera movement only when useful.
+7. Keep the characters visually identical between scenes.
+8. Do not introduce new characters unless the script requires them.
+9. Do not change clothes, faces, hairstyles or accessories.
+10. Do not put subtitles or written text into the video.
+11. Do not invent additional events.
+12. Write prompts in English.
+13. Keep Russian dialogue in Russian if dialogue is included.
+14. Each prompt must be understandable independently.
+
+OUTPUT FORMAT:
+
+MODEL: [selected model]
+
+SCENE 1
+Duration: [requested duration]
+Prompt:
+[Complete English prompt]
+
+Russian dialogue:
+[Dialogue from the script]
+
+SCENE 2
+Duration: [requested duration]
+Prompt:
+[Complete English prompt]
+
+Russian dialogue:
+[Dialogue from the script]
+
+Continue until all scenes are covered.
+
+At the end add:
+CHARACTER CONSISTENCY REMINDER:
+[Short reminder of the permanent character designs]
+"""
+
+        result = ask_groq(
+            system_prompt,
+            f"""
+Selected Google Flow model: {data.model}
+
+Requested scene duration: {data.duration_seconds} seconds.
+
+Original Russian script:
+
+{data.script}
+
+Create separate ready-to-copy prompts
+for every scene in the script.
+Do not omit any scene.
+""",
+            max_tokens=8000
         )
+
+        return {
+            "success": True,
+            "video_platform": "Google Flow",
+            "model": data.model,
+            "duration_seconds": data.duration_seconds,
+            "generation_mode": "Manual generation in official Google Flow",
+            "prompts": result
+        }
 
     except HTTPException:
         raise
 
     except Exception as e:
+
         raise HTTPException(
             status_code=500,
-            detail=f"Ошибка генерации видео: {str(e)}"
+            detail=f"Ошибка подготовки Flow-промптов: {str(e)}"
         )
 
-    finally:
-        image.file.close()
 
+# ==========================================
+# ЗАГРУЗКА ГОТОВОГО ВИДЕО ИЗ GOOGLE FLOW
+# ==========================================
 
-# =========================
-# ВИДЕО: BASE64 ENDPOINT
-# =========================
-
-@app.post("/generate-video")
-def generate_video(data: VideoRequest):
+@app.post("/upload-video")
+def upload_video(
+    video: UploadFile = File(...)
+):
 
     try:
 
-        image_data = data.image_data.strip()
-        extension = ".png"
+        filename = video.filename or "video.mp4"
 
-        if image_data.startswith("data:"):
+        extension = Path(filename).suffix.lower()
 
-            header, image_data = image_data.split(",", 1)
+        if extension not in [".mp4", ".webm", ".mov"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Поддерживаются MP4, WEBM и MOV"
+            )
 
-            if (
-                "image/jpeg" in header
-                or "image/jpg" in header
-            ):
-                extension = ".jpg"
+        content = video.file.read()
 
-            elif "image/webp" in header:
-                extension = ".webp"
+        if not content:
+            raise HTTPException(
+                status_code=400,
+                detail="Видеофайл пуст"
+            )
 
-        image_bytes = base64.b64decode(
-            image_data,
-            validate=True
+        if len(content) > 100 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Максимальный размер видео — 100 МБ"
+            )
+
+        new_filename = (
+            f"flow_{uuid.uuid4().hex}{extension}"
         )
 
-        if not image_bytes:
-            raise ValueError("Изображение пустое")
+        destination = OUTPUT_DIR / new_filename
 
-        return create_video(
-            image_bytes,
-            extension,
-            data.prompt,
-            data.duration_seconds,
-            data.steps
-        )
+        with open(destination, "wb") as output:
+            output.write(content)
+
+        return {
+            "success": True,
+            "message": "Видео из Google Flow загружено",
+            "filename": new_filename,
+            "video_url": f"/videos/{new_filename}"
+        }
+
+    except HTTPException:
+        raise
 
     except Exception as e:
 
         raise HTTPException(
             status_code=500,
-            detail=f"Ошибка генерации видео: {str(e)}"
+            detail=f"Ошибка загрузки видео: {str(e)}"
         )
 
+    finally:
+        video.file.close()
 
-# =========================
-# ПРОВЕРКА AGNES API
-# =========================
 
-@app.get("/agnes-api-info")
-def agnes_api_info():
+# ==========================================
+# СПИСОК СОХРАНЁННЫХ ВИДЕО
+# ==========================================
+
+@app.get("/videos-list")
+def videos_list():
+
+    videos = []
+
+    for file in OUTPUT_DIR.iterdir():
+
+        if file.is_file() and file.suffix.lower() in [
+            ".mp4", ".webm", ".mov"
+        ]:
+
+            videos.append({
+                "filename": file.name,
+                "video_url": f"/videos/{file.name}",
+                "size_mb": round(
+                    file.stat().st_size / (1024 * 1024),
+                    2
+                )
+            })
 
     return {
-        "success": bool(AGNES_API_KEY),
-        "video_engine": AGNES_MODEL,
-        "api_base": AGNES_BASE_URL,
-        "agnes_api_key": (
-            "configured" if AGNES_API_KEY else "missing"
-        ),
-        "video_endpoint": "/generate-video-upload",
-        "mode": "keyframe",
-        "resolution": "720P"
+        "success": True,
+        "count": len(videos),
+        "videos": videos
     }
 
 
-# =========================
-# СОВМЕСТИМОСТЬ СО СТАРЫМ URL
-# =========================
+# ==========================================
+# СТАТУС GOOGLE FLOW
+# ==========================================
 
-@app.get("/wan-api-info")
-def old_wan_api_info():
+@app.get("/flow-info")
+def flow_info():
 
     return {
-        "success": bool(AGNES_API_KEY),
-        "message": "Wan 2.2 заменён на Agnes AI",
-        "video_engine": AGNES_MODEL,
-        "agnes_api_key": (
-            "configured" if AGNES_API_KEY else "missing"
+        "success": True,
+        "platform": "Google Flow",
+        "models": [
+            "Veo 3.1 Lite",
+            "Omni Flash 1.2"
+        ],
+        "integration": "Official website",
+        "api_connection": False,
+        "free_credits": "Managed by Google account",
+        "prompt_endpoint": "/generate-flow-prompts",
+        "upload_endpoint": "/upload-video",
+        "note": (
+            "Video generation happens in the official "
+            "Google Flow interface. This application "
+            "prepares prompts and accepts finished videos."
         )
     }
